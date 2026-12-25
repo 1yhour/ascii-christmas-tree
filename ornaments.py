@@ -49,6 +49,29 @@ def paint(font, w, h, color_at):
     return surf
 
 
+class Reveal:
+    """A picture that builds itself from the bottom up, like the tree."""
+
+    def __init__(self, size, parts):
+        """parts is a list of (x, y, small_surface)."""
+        height = size[1]
+        self.parts = sorted(
+            parts, key=lambda p: 1 - p[1] / height + random.uniform(0, 0.18))
+        self.surface = pygame.Surface(size, pygame.SRCALPHA)
+        self.shown = 0
+
+    def update(self, k):
+        """k goes from 0 (empty) to 1 (complete)."""
+        target = int(len(self.parts) * max(0.0, min(1.0, k)))
+        if target < self.shown:                 # replay: start again
+            self.surface.fill((0, 0, 0, 0))
+            self.shown = 0
+        for x, y, tile in self.parts[self.shown:target]:
+            self.surface.blit(tile, (x, y))
+        self.shown = target
+        return self.surface
+
+
 def steps(k):
     return round(k * 8) / 8          # few shades = fewer glyphs to render
 
@@ -216,11 +239,12 @@ def gift(font, w, h, paper, rib, plaid=False):
         else:
             return None
         return mix(base, steps(k))
-    return paint(font, w + d, front_y + h, color_at)
+    size = (w + d, front_y + h)
+    return Reveal(size, cells(font, *size, color_at))
 
 
 def make_gifts(font):
-    """[(sprite, angle around the tree, distance from the trunk)]"""
+    """[(reveal, angle around the tree, distance from the trunk)]"""
     specs = (
         (62, 46, (190, 45, 50), BLUE, True, 0.2, 178),
         (44, 54, (45, 60, 140), RED, False, 1.0, 215),

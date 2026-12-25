@@ -3,24 +3,23 @@
 Run:   python tree.py
 Keys:  SPACE pause   R replay   S skip the build-up   ESC quit
 Needs: pip install pygame-ce
-Files needed in the same folder: art.py, ornaments.py, greeting.png
+Files needed in the same folder: art.py, ornaments.py, greeting_data.py
 """
 import math
 import random
-from pathlib import Path
-
 import pygame
 
 import art
+import greeting_data
 import ornaments
 
 # ---------------- settings you can change ----------------
-NAME = "Lyhour"
-WIDTH, HEIGHT = 600, 900
+NAME = "1yhour"
+WIDTH, HEIGHT = 900, 900
 FPS = 30
-SPIN = 0.6              # radians per second
+SPIN = 0.8             # radians per second
 LEAVES = 4200
-LIGHTS = 170
+LIGHTS = 200
 TIERS = 9               # layers of branches
 TREE_H = 500            # pixels
 RADIUS = 215
@@ -47,15 +46,6 @@ def clamp(v, lo=0.0, hi=1.0):
 def progress(t, start, end):
     """0 before start, 1 after end, smooth in between."""
     return clamp((t - start) / (end - start))
-
-
-def bounce(k):
-    """0 -> 1 like a dropped box that bounces twice."""
-    if k < 0.6:
-        return (k / 0.6) ** 2
-    if k < 0.85:
-        return 1 - 0.12 * (1 - ((k - 0.725) / 0.125) ** 2)
-    return 1 - 0.04 * (1 - ((k - 0.925) / 0.075) ** 2)
 
 
 # ---------------- the 3D model ----------------
@@ -159,11 +149,7 @@ class Scene:
         self.sleigh = art.make_sleigh(self.font)
         self.gifts = ornaments.make_gifts(small)
 
-        # the star: each cell gets its own start point for the fly-in
-        self.star_cells = [
-            (x, y, tile, random.uniform(0, 6.3), random.uniform(120, 380),
-             random.uniform(0, 0.6))
-            for x, y, tile in ornaments.topper(small)]
+        self.star = ornaments.Reveal((116, 116), ornaments.topper(small))
         self.greeting = self.make_greeting()
 
     def glyph(self, char, color, shade=SHADES - 1):
@@ -192,21 +178,29 @@ class Scene:
         return ground
 
     def make_greeting(self):
-        """Turn greeting.png into a picture made of characters."""
-        path = Path(__file__).with_name("greeting.png")
-        mask = pygame.image.load(str(path))
-        w, h = mask.get_size()
-        out = pygame.Surface((w, h), pygame.SRCALPHA)
-        for y in range(0, h, 4):
-            for x in range(0, w, 4):
-                if mask.get_at((x, y))[0] > 100:
-                    img = self.glyph(random.choice("#%@*"), SNOW)
-                    out.blit(img, img.get_rect(center=(x, y)))
-        name = self.big.render(f"~ from {NAME} ~", True, GOLD)
-        full = pygame.Surface((w, h + 34), pygame.SRCALPHA)
-        full.blit(out, (0, 0))
-        full.blit(name, name.get_rect(center=(w // 2, h + 20)))
-        return full
+        """Red letters with snow on top, then your name in gold."""
+        rows = greeting_data.ROWS
+        width = len(rows[0]) * 4
+        parts = []
+        for j, row in enumerate(rows):
+            for i, mark in enumerate(row):
+                if mark != "#":
+                    continue
+                snowy = j < 9 and (j == 0 or rows[j - 1][i] != "#")
+                color = SNOW if snowy else (RED if j < 14 else GREEN)
+                parts.append((i * 4 - 1, j * 4,
+                              self.glyph(random.choice("#%@*"), color)))
+        text = ornaments.Reveal((width, len(rows) * 4 + 8), parts)
+
+        parts = []      # the name is a second layer, built after the text
+        name = f"*  from {NAME}  *"
+        step = self.big.size("m")[0]
+        x = (width - step * len(name)) // 2
+        for i, char in enumerate(name):
+            color = GREEN if char == "*" else GOLD
+            parts.append((x + i * step, 0,
+                          self.big.render(char, True, color)))
+        return text, ornaments.Reveal((width, 22), parts)
 
     def ornament(self, name, shade):
         key = (name, shade)
@@ -270,30 +264,23 @@ class Scene:
 
         # gifts drop from the sky, bounce, and then turn with the tree
         for i, (image, a, r) in enumerate(self.gifts):
-            start = 15.5 + i * 0.3
+            start = 16.0 + i * 0.35
             if t < start:
                 continue
             x, z = r * math.cos(a), r * math.sin(a)
             rx, rz = x * ca - z * sa, x * sa + z * ca
             s = CAMERA / (CAMERA + rz)
             gx, gy = WIDTH / 2 + rx * s, BASE_Y + 58 - rz * TILT * s
-            k = progress(t, start, start + 1.3)
-            drop = (1 - bounce(k)) * 420
-            w = image.get_width()
-            shadow = pygame.Surface((w + 16, 14), pygame.SRCALPHA)
-            pygame.draw.ellipse(shadow, (0, 0, 0, int(120 * k)),
-                                shadow.get_rect())
-            items.append((rz + 0.1, shadow,
-                          shadow.get_rect(center=(gx, gy)).topleft, 0))
-            rect = image.get_rect(midbottom=(gx, gy - drop))
-            items.append((rz, image, rect.topleft, 0))
+            surf = image.update(progress(t, start, start + 1.5))
+            rect = surf.get_rect(midbottom=(gx, gy))
+            items.append((rz, surf, rect.topleft, 0))
 
         items.sort(key=lambda item: item[0], reverse=True)   # far first
         screen.blits([(img, pos, None, flags)
                       for _, img, pos, flags in items], doreturn=False)
 
-        if t >= 19:   # the sleigh crosses the sky every 12 seconds
-            u = ((t - 19) % 12) / 8
+        if t >= 23.5:   # the sleigh crosses the sky every 12 seconds
+            u = ((t - 23.5) % 12) / 8
             if u <= 1:
                 x = -self.sleigh.get_width() + u * (WIDTH + self.sleigh.get_width())
                 y = 75 + 18 * math.sin(u * math.pi * 3)
@@ -304,17 +291,20 @@ class Scene:
 
         self.draw_snow(screen, t)
 
-        if t >= 20:
-            self.greeting.set_alpha(int(255 * progress(t, 20, 22)))
-            screen.blit(self.greeting,
-                        self.greeting.get_rect(midtop=(WIDTH // 2, BASE_Y + 110)))
+        if t >= 20:   # the text builds only after the tree is finished
+            text, name = self.greeting
+            for layer, y, start, end in ((text, 100, 20, 22.8),
+                                         (name, 196, 22.8, 23.5)):
+                surf = layer.update(progress(t, start, end))
+                screen.blit(surf,
+                            surf.get_rect(midtop=(WIDTH // 2, BASE_Y + y)))
 
         info = f"rotation {math.degrees(angle) % 360:05.1f}  lights {lights_on}"
         screen.blit(self.font.render(info, True, (120, 130, 165)), (12, 10))
 
     def draw_star(self, screen, t):
-        """14s-16s: sparks fly in and build the star. Then it shines."""
-        cx, cy, half = WIDTH / 2, TOP_Y - 34, 58
+        """14s-16s: the star builds bottom-up like the tree. Then it shines."""
+        cx, cy = WIDTH / 2, TOP_Y - 34
         glow = progress(t, 15.6, 16.2)
         if glow > 0:
             flash = 1 + 0.6 * math.sin(progress(t, 15.9, 16.9) * math.pi)
@@ -333,14 +323,8 @@ class Scene:
                     screen.blit(self.glyph("*" if d % 2 else "+", GOLD, shade),
                                 (cx + d * math.cos(a) - 3,
                                  cy + d * math.sin(a) - 6))
-        parts = []
-        for x, y, tile, angle, dist, delay in self.star_cells:
-            k = progress(t, 14 + delay, 15.4 + delay)
-            away = (1 - k) * dist
-            turn = angle + k * 4
-            parts.append((tile, (cx - half + x + away * math.cos(turn),
-                                 cy - half + y + away * math.sin(turn))))
-        screen.blits(parts, doreturn=False)
+        star = self.star.update(progress(t, 14, 15.8))
+        screen.blit(star, star.get_rect(center=(cx, cy)))
 
     def draw_snow(self, screen, t):
         for x, y, speed, phase, char in self.flakes:
@@ -375,7 +359,7 @@ def main():
                 elif event.key == pygame.K_r:
                     t = 0.0
                 elif event.key == pygame.K_s:
-                    t = max(t, 23.0)
+                    t = max(t, 25.0)
         if not paused:
             t += dt
         scene.draw(canvas, t)
