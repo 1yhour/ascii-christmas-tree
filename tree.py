@@ -17,10 +17,11 @@ import ornaments
 NAME = "1yhour"
 WIDTH, HEIGHT = 900, 900
 FPS = 30
-SPIN = 0.8             # radians per second
-LEAVES = 4200
+SEED = 1225             # fixed seed -> the same tree geometry every run
+SPIN = 0.9             # radians per second
+LEAVES = 5000
 LIGHTS = 200
-TIERS = 9               # layers of branches
+TIERS = 11               # layers of branches
 TREE_H = 500            # pixels
 RADIUS = 215
 TOP_Y = 170             # screen y of the tree tip
@@ -36,7 +37,11 @@ FROST = (165, 215, 185)
 BROWN = (170, 105, 55)
 GOLD = (255, 205, 80)
 RED = (235, 65, 65)
-BULBS = [(255, 204, 97), (255, 224, 140), (255, 179, 77)]
+BULBS = [(255, 226, 182),   # warm white
+         (255, 186, 84),    # golden
+         (204, 224, 252)]   # subtle cool white
+GLOW_LEVELS = 8            # pre-rendered brightness steps for the glow layers
+LIGHT_NEIGHBORS = 20       # closest leaves lit by each bulb
 
 
 def clamp(v, lo=0.0, hi=1.0):
@@ -49,44 +54,126 @@ def progress(t, start, end):
 
 
 # ---------------- the 3D model ----------------
-def envelope(h):
-    """Radius of the tree at h (0 = tip, 1 = base), with layered branches."""
+def lobe(angle, h):
+    """Fixed, smooth asymmetry: no two sides of the crown look the same."""
+    return (1.0
+            + 0.060 * math.cos(angle - 0.7 + 1.1 * h)
+            + 0.040 * math.cos(2 * angle + 1.9 - 0.6 * h)
+            + 0.020 * math.cos(3 * angle - 0.4 + 2.0 * h))
+
+
+def envelope(h, angle=0.0):
+    """Radius of the tree at h (0 = tip, 1 = base), layered and uneven."""
     saw = (h * TIERS) % 1.0
-    return RADIUS * h * (0.70 + 0.30 * saw)
+    # slightly concave profile: full lower tiers, shorter upper tiers
+    return RADIUS * (h ** 1.08) * (0.70 + 0.30 * saw) * lobe(angle, h)
 
 
 def on_tree(h, angle, depth=1.0):
-    r = envelope(h) * depth
+    r = envelope(h, angle) * depth
     return r * math.cos(angle), TREE_H * h, r * math.sin(angle)
 
 
-def build_model():
-    """Return a list of points: (x, y, z, kind, char, color, appear_time).
+def shoot_point(shoot, u):
+    """Point on a curved branch. u = 0 at its base, u = 1 at its tip."""
+    r0, az, reach, bend, y0, droop, sag, _ = shoot
+    r = r0 + reach * u
+    a = az + bend * u * u
+    return r * math.cos(a), y0 + droop * (u ** sag), r * math.sin(a)
 
-    y is measured downward from the tip.
+
+def build_model():
+    """Return a list of points: (x, y, z, kind, char, color, appear_time, size).
+
+    y is measured downward from the tip. A private seeded RNG keeps the tree
+    identical on every run, and this runs once at startup (never per frame).
     """
+    rng = random.Random(SEED)
     pts = []
     tau = 2 * math.pi
 
-    # trunk
+    # trunk, slightly tapered
     for _ in range(420):
-        y = random.uniform(TREE_H * 0.12, TREE_H + 45)
-        a = random.uniform(0, tau)
-        pts.append((24 * math.cos(a), y, 24 * math.sin(a), "leaf",
-                    random.choice("#%|"), BROWN,
-                    2.0 * (1 - y / (TREE_H + 45))))
+        y = rng.uniform(TREE_H * 0.12, TREE_H + 45)
+        a = rng.uniform(0, tau)
+        rad = 24 * (1.0 - 0.22 * y / (TREE_H + 45))
+        pts.append((rad * math.cos(a), y, rad * math.sin(a), "leaf",
+                    rng.choice("#%|"), BROWN,
+                    2.0 * (1 - y / (TREE_H + 45)), 1))
 
-    # leaves and the snow lying on them
-    for _ in range(LEAVES):
-        h = clamp(math.sqrt(random.random()), 0.02, 1.0)
-        x, y, z = on_tree(h, random.uniform(0, tau), random.uniform(0.72, 1.0))
-        grow = 0.4 + 3.4 * (1 - h) + random.uniform(0, 0.3)
-        pts.append((x, y, z, "leaf", random.choice("##%%*"),
-                    random.choice((GREEN, GREEN, DARK_GREEN, DARK_GREEN,
-                                   FROST)), grow))
-        if (h * TIERS) % 1.0 > 0.82 and random.random() < 0.13:
-            pts.append((x, y - 4, z, "leaf", random.choice("*.+"), SNOW,
-                        random.uniform(4.0, 6.0)))
+    # curved branches + side twigs, one whorl per tier (0 = top, TIERS-1 = base)
+    shoots = []     # (r0, az, reach, bend, y0, droop, sag, weight)
+
+    for k in range(TIERS):
+        down = (k + 0.5) / TIERS                     # 0 tip .. 1 base
+        count = max(3, int(round(6 + 8 * down)))     # more branches lower down
+        spin = rng.uniform(0, tau)
+        tier_len = rng.uniform(0.88, 1.08)           # tier-to-tier variation
+        for b in range(count):
+            az = spin + (b + rng.uniform(-0.32, 0.32)) * tau / count
+            h_tip = (k + rng.uniform(0.80, 0.98)) / TIERS
+            full = RADIUS * (h_tip ** 1.08) * lobe(az, h_tip)
+            length = full * tier_len * rng.uniform(0.72, 1.08)
+            r0 = rng.uniform(5, 14)
+            y0 = (k + rng.uniform(0.0, 0.12)) / TIERS * TREE_H + rng.uniform(-5, 5)
+            y_end = h_tip * TREE_H + rng.uniform(-3, 3)
+            bend = rng.uniform(-0.30, 0.30)          # sideways sweep (curvature)
+            sag = rng.uniform(1.5, 2.1)              # how late the branch droops
+            shoot = (r0, az, max(6.0, length - r0), bend, y0,
+                     y_end - y0, sag, length)
+            shoots.append(shoot)
+
+            # one to three shorter twigs branching off each main branch
+            for _ in range(rng.randint(1, 3)):
+                u0 = rng.uniform(0.28, 0.78)
+                side = rng.choice((-1, 1))
+                x0, yt, z0 = shoot_point(shoot, u0)
+                rp = math.hypot(x0, z0)
+                az_p = math.atan2(z0, x0)
+                tlen = (length - rp) * rng.uniform(0.34, 0.62)
+                if tlen < 6.0:
+                    continue
+                shoots.append((rp, az_p + side * rng.uniform(0.45, 0.85),
+                               tlen, rng.uniform(-0.35, 0.35), yt,
+                               rng.uniform(0.16, 0.40) * tlen + rng.uniform(2, 6),
+                               rng.uniform(1.4, 2.0), tlen))
+
+    # leaves: pick a branch with probability proportional to its length, then
+    # place needles toward the tips with a little 3D scatter for volume
+    picks = rng.choices(shoots, weights=[s[7] for s in shoots], k=LEAVES)
+    for shoot in picks:
+        r0, az, reach, bend, y0, droop, sag, _ = shoot
+        u = 0.08 + 0.92 * (rng.random() ** 0.72)
+        r = r0 + reach * u
+        a = az + bend * u * u
+        y = y0 + droop * (u ** sag)
+        r += rng.uniform(-1.0, 1.0) * (2.5 + 5.0 * u)
+        a += rng.uniform(-1.0, 1.0) * (2.5 + 4.0 * u) / max(r, 20.0)
+        y += rng.uniform(-1.0, 1.0) * (2.5 + 3.0 * u) + rng.uniform(0, 3.0)
+        x, z = r * math.cos(a), r * math.sin(a)
+        h = clamp(y / TREE_H, 0.0, 1.0)
+
+        q = rng.random()
+        size = 0 if q < 0.28 else (2 if q > 0.80 else 1)
+        if u > 0.78 and rng.random() < 0.55:
+            char = rng.choice("**^^v/\\|")
+        elif rng.random() < 0.30:
+            char = rng.choice("/\\|")
+        else:
+            char = rng.choice("####%%%%*")
+        if u < 0.5 and rng.random() < 0.45:
+            color = DARK_GREEN
+        elif u > 0.68 and rng.random() < 0.16:
+            color = FROST
+        else:
+            color = rng.choice((GREEN, GREEN, DARK_GREEN, DARK_GREEN))
+        grow = 0.4 + 3.4 * (1 - h) + rng.uniform(0, 0.3)
+        pts.append((x, y, z, "leaf", char, color, grow, size))
+
+        # snow resting on the upper side of the tier
+        if (h * TIERS) % 1.0 > 0.80 and rng.random() < 0.14:
+            pts.append((x, y - 4, z, "leaf", rng.choice("*.+"), SNOW,
+                        rng.uniform(4.0, 6.0), 1))
 
     # ornaments, spread evenly with the golden angle
     def hang(names, count, low, high, start, offset, out=1.07):
@@ -94,7 +181,7 @@ def build_model():
             h = low + (high - low) * (i + 0.5) / count
             x, y, z = on_tree(h, i * 2.39996 + offset, out)
             pts.append((x, y, z, "orn", names[i % len(names)], None,
-                        start + 2.0 * i / count))
+                        start + 2.0 * i / count, 1))
 
     hang(("ribbon", "ribbon2"), 24, 0.14, 0.96, 6.0, 0.0, 1.02)
     hang(("white", "blue", "porcelain"), 18, 0.20, 0.94, 8.0, 1.1)
@@ -106,30 +193,42 @@ def build_model():
 
     # lights
     for i in range(LIGHTS):
-        h = math.sqrt(random.uniform(0.02, 0.98))
-        x, y, z = on_tree(h, random.uniform(0, tau), 1.03)
-        pts.append((x, y, z, "light", random.choice("@o*"),
-                    random.choice(BULBS), 9.0 + 5.0 * i / LIGHTS))
+        h = math.sqrt(rng.uniform(0.02, 0.98))
+        x, y, z = on_tree(h, rng.uniform(0, tau), 1.03)
+        pts.append((x, y, z, "light", rng.choice("@o*"),
+                    rng.choice(BULBS), 9.0 + 5.0 * i / LIGHTS, 1))
     return pts
 
 
 # ---------------- drawing helpers ----------------
-def make_glow(radius, color):
+def make_glow(radius, color, falloff=1.6, strength=0.55):
     """A soft round light, to be added on top of the picture."""
     surf = pygame.Surface((radius * 2, radius * 2))
     for r in range(radius, 0, -1):
-        k = (1 - r / radius) ** 1.6 * 0.55
+        k = (1 - r / radius) ** falloff * strength
         pygame.draw.circle(surf, [int(c * k) for c in color],
                            (radius, radius), r)
     return surf
 
 
+def blend(color, target, k):
+    """Mix color toward target: k=0 keeps color, k=1 gives target."""
+    return tuple(int(c + (t - c) * k) for c, t in zip(color, target))
+
+
 class Scene:
     def __init__(self):
-        self.font = pygame.font.SysFont(
-            "consolas,menlo,dejavusansmono,couriernew", 11, bold=True)
-        self.big = pygame.font.SysFont(
-            "consolas,menlo,dejavusansmono,couriernew", 16, bold=True)
+        family = "consolas,menlo,dejavusansmono,couriernew"
+        self.font = pygame.font.SysFont(family, 11, bold=True)
+        self.big = pygame.font.SysFont(family, 16, bold=True)
+        # leaf glyph sizes: small, normal, large
+        self.fonts = {0: pygame.font.SysFont(family, 7, bold=True),
+                      1: self.font,
+                      2: pygame.font.SysFont(family, 14, bold=True)}
+        self.offsets = {}
+        for size, font in self.fonts.items():
+            w, h = font.size("M")
+            self.offsets[size] = (w / 2.0, h / 2.0)
         self.cache = {}
         self.model = build_model()
         self.sky = self.make_sky()
@@ -140,10 +239,8 @@ class Scene:
         self.flakes = [(random.randrange(WIDTH), random.randrange(HEIGHT),
                         random.uniform(20, 60), random.uniform(0, 6.3),
                         random.choice("..*+")) for _ in range(120)]
-        self.glows = {c: make_glow(13, c) for c in BULBS}
         self.star_glow = make_glow(95, GOLD)
-        small = pygame.font.SysFont(
-            "consolas,menlo,dejavusansmono,couriernew", 7, bold=True)
+        small = self.fonts[0]
         self.sprites = ornaments.make_all(small)
         self.shaded = {}
         self.sleigh = art.make_sleigh(self.font)
@@ -151,13 +248,14 @@ class Scene:
 
         self.star = ornaments.Reveal((116, 116), ornaments.topper(small))
         self.greeting = self.make_greeting()
+        self.boot_lights()
 
-    def glyph(self, char, color, shade=SHADES - 1):
-        """Render each (char, color, shade) once, then reuse it."""
-        key = (char, color, shade)
+    def glyph(self, char, color, shade=SHADES - 1, size=1):
+        """Render each (char, color, shade, size) once, then reuse it."""
+        key = (char, color, shade, size)
         if key not in self.cache:
             k = 0.30 + 0.70 * shade / (SHADES - 1)
-            self.cache[key] = self.font.render(
+            self.cache[key] = self.fonts[size].render(
                 char, True, [int(c * k) for c in color])
         return self.cache[key]
 
@@ -175,6 +273,17 @@ class Scene:
             for x in range(0, WIDTH, 8):
                 ground.blit(self.glyph(random.choice("--=="), (110, 125, 165),
                                        random.randrange(1, 4)), (x, y))
+        # soft shadow cast by the tree onto the snow
+        spot = pygame.Surface((64, 24), pygame.SRCALPHA)
+        for py in range(24):
+            for px in range(64):
+                d = ((px - 31.5) / 31.5) ** 2 + ((py - 11.5) / 11.5) ** 2
+                if d < 1.0:
+                    spot.set_at((px, py),
+                                (4, 6, 14, int(120 * (1.0 - d) ** 1.6)))
+        shadow = pygame.transform.smoothscale(spot, (700, 170))
+        ground.blit(shadow,
+                    shadow.get_rect(center=(WIDTH // 2, BASE_Y + 64)))
         return ground
 
     def make_greeting(self):
@@ -211,11 +320,90 @@ class Scene:
             self.shaded[key] = img
         return self.shaded[key]
 
-    def add_glow(self, items, depth, color, x, y):
-        """Queue a glow just in front of its bulb, so gifts can hide it."""
-        glow = self.glows[color]
-        items.append((depth - 0.01, glow, glow.get_rect(center=(x, y)).topleft,
-                      pygame.BLEND_RGB_ADD))
+    @staticmethod
+    def lit_tint(color, level):
+        """Leaf color when a nearby bulb shines on it (level 1..3)."""
+        k = (0.0, 0.22, 0.42, 0.60)[level]
+        return blend(color, (255, 238, 205), k)
+
+    def boot_lights(self):
+        """Precompute light metadata, glow sprites, leaf lighting and shadows.
+
+        Everything here is built once at startup, so the frame loop only does
+        cheap lookups and never regenerates bulbs, glows or neighbour lists.
+        """
+        # static branch shadows: leaves tucked under a tier and deep inside
+        # the crown get less light, so the boughs read as separate layers
+        self.shadow = [1.0] * len(self.model)
+        foliage = []
+        for i, (x, y, z, kind, char, color, appear, size) in enumerate(self.model):
+            if kind != "leaf" or color not in (GREEN, DARK_GREEN, FROST):
+                continue
+            foliage.append((i, x, y, z))
+            h = clamp(y / TREE_H, 0.0, 1.0)
+            saw = (h * TIERS) % 1.0
+            env = envelope(h, math.atan2(z, x))
+            depth = clamp(math.hypot(x, z) / env, 0.0, 1.2) if env > 1.0 else 0.0
+            shelf = 0.62 + 0.38 * clamp(saw / 0.45)   # under the bough above
+            inner = 0.80 + 0.20 * clamp((depth - 0.60) / 0.35)
+            self.shadow[i] = shelf * inner
+
+        # per-light intensity and slow, slightly irregular flicker
+        rng = random.Random(SEED + 1)
+        tau = 2 * math.pi
+        self.lights = []       # (model index, x, y, z, tone, base, ph1, sp1, ph2, sp2, appear)
+        for i, (x, y, z, kind, char, color, appear, size) in enumerate(self.model):
+            if kind != "light":
+                continue
+            self.lights.append((
+                i, x, y, z, BULBS.index(color),
+                rng.uniform(0.70, 1.0),          # base brightness
+                rng.uniform(0.0, tau),           # main flicker phase
+                rng.uniform(1.1, 2.4),           # main flicker speed (slow)
+                rng.uniform(0.0, tau),           # secondary phase
+                rng.uniform(0.5, 1.1),           # secondary speed
+                appear))
+
+        # two glow layers per tone and brightness level:
+        # a small hot core and a larger, faint halo (both additive)
+        self.glow_core = []
+        self.glow_halo = []
+        for color in BULBS:
+            hot = blend(color, (255, 255, 255), 0.58)
+            cores, halos = [], []
+            for k in range(GLOW_LEVELS):
+                f = (k + 1) / GLOW_LEVELS
+                cores.append(make_glow(5, hot, 2.2, 0.92 * f))
+                halos.append(make_glow(22, color, 2.0, 0.26 * f))
+            self.glow_core.append(cores)
+            self.glow_halo.append(halos)
+
+        # closest leaves to each bulb, so nearby foliage catches its light
+        reach = 46.0
+        self.light_leaves = {}
+        self.lit_color = {}
+        combos = set()
+        for i, x, y, z, tone, base, ph1, sp1, ph2, sp2, appear in self.lights:
+            close = []
+            for li, lx, ly, lz in foliage:
+                d2 = (lx - x) ** 2 + (ly - y) ** 2 + (lz - z) ** 2
+                if d2 < reach * reach:
+                    close.append((d2, li))
+            close.sort()
+            near = []
+            for d2, li in close[:LIGHT_NEIGHBORS]:
+                w = 1.0 - math.sqrt(d2) / reach
+                near.append((li, w * w))
+                combos.add((self.model[li][4], self.model[li][5], self.model[li][7]))
+            self.light_leaves[i] = near
+
+        # pre-render the lit glyph variants so the first lit frame is smooth
+        for char, color, size in combos:
+            for lvl in (1, 2, 3):
+                c = self.lit_tint(color, lvl)
+                self.lit_color[(color, lvl)] = c
+                for shade in range(SHADES):
+                    self.glyph(char, c, shade, size)
 
     def draw(self, screen, t):
         screen.blit(self.sky, (0, 0))
@@ -227,9 +415,29 @@ class Scene:
         # rotate + project every visible point
         angle = t * SPIN
         ca, sa = math.cos(angle), math.sin(angle)
-        items = []          # (depth, image, position)
+        items = []          # (depth, image, position, flags)
+
+        # lighting pre-pass: per-bulb flicker, glow level and leaf light
+        light_state = {}
+        illum = [0.0] * len(self.model)
+        for (idx, lx, ly, lz, tone, base, ph1, sp1,
+             ph2, sp2, appear) in self.lights:
+            if t < appear:
+                continue
+            rz_l = lx * sa + lz * ca
+            front_l = clamp(0.5 - rz_l / (2 * RADIUS))
+            flick = (1.0 + 0.10 * math.sin(t * sp1 + ph1)
+                     + 0.04 * math.sin(t * sp2 + ph2))
+            bright = clamp(base * flick)
+            wide = clamp(bright * (0.40 + 0.60 * front_l))
+            lev = int(wide * (GLOW_LEVELS - 1) + 0.5)
+            light_state[idx] = (tone, lev, bright)
+            shine = bright * (0.55 + 0.45 * front_l)
+            for li, w in self.light_leaves[idx]:
+                illum[li] += shine * w
+
         lights_on = 0
-        for x, y, z, kind, char, color, appear in self.model:
+        for idx, (x, y, z, kind, char, color, appear, size) in enumerate(self.model):
             if t < appear:
                 continue
             rx = x * ca - z * sa
@@ -252,15 +460,31 @@ class Scene:
                 continue
             if kind == "light":
                 lights_on += 1
-                twinkle = math.sin(t * 4 + x * 0.3 + y * 0.7)
-                if twinkle > -0.4:
-                    shade = SHADES - 1
-                    if front > 0.35:
-                        self.add_glow(items, rz, color, sx, sy)
-                else:
-                    shade = 1
-            items.append((rz, self.glyph(char, color, shade),
-                          (sx - 3, sy - 6), 0))
+                tone, lev, bright = light_state[idx]
+                halo = self.glow_halo[tone][lev]
+                core = self.glow_core[tone][lev]
+                # soft outer halo behind the bulb, hot core in front of it
+                items.append((rz + 0.02, halo,
+                              halo.get_rect(center=(sx, sy)).topleft,
+                              pygame.BLEND_RGB_ADD))
+                lshade = min(SHADES - 1, 2 + int(bright * (SHADES - 3) + 0.5))
+                dx, dy = self.offsets[size]
+                items.append((rz, self.glyph(char, color, lshade, size),
+                              (sx - dx, sy - dy), 0))
+                items.append((rz - 0.02, core,
+                              core.get_rect(center=(sx, sy)).topleft,
+                              pygame.BLEND_RGB_ADD))
+                continue
+            # leaves/trunk: static branch shadow + glow from nearby bulbs
+            shade = int(front * self.shadow[idx] * (SHADES - 1) + 0.5)
+            li = illum[idx]
+            if li > 0.05 and color in (GREEN, DARK_GREEN, FROST):
+                lvl = 1 if li < 0.20 else (2 if li < 0.45 else 3)
+                color = self.lit_color[(color, lvl)]
+                shade = min(SHADES - 1, shade + lvl)
+            dx, dy = self.offsets[size]
+            items.append((rz, self.glyph(char, color, shade, size),
+                          (sx - dx, sy - dy), 0))
 
         # gifts drop from the sky, bounce, and then turn with the tree
         for i, (image, a, r) in enumerate(self.gifts):
