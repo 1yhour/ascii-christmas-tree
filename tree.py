@@ -18,7 +18,7 @@ NAME = "1yhour"
 WIDTH, HEIGHT = 900, 900
 FPS = 30
 SEED = 1225             # fixed seed -> the same tree geometry every run
-SPIN = 0.9             # radians per second
+SPIN = 0.5             # radians per second
 LEAVES = 5000
 LIGHTS = 200
 TIERS = 11               # layers of branches
@@ -42,6 +42,35 @@ BULBS = [(255, 226, 182),   # warm white
          (204, 224, 252)]   # subtle cool white
 GLOW_LEVELS = 8            # pre-rendered brightness steps for the glow layers
 LIGHT_NEIGHBORS = 20       # closest leaves lit by each bulb
+
+# depth-aware foliage shading
+LEAF_TONES = (
+    (36, 112, 76),     # deep pine
+    (46, 140, 84),     # forest
+    (58, 166, 92),     # pine green
+    (76, 194, 102),    # leaf green
+    (98, 206, 114),    # fresh green
+    (126, 204, 118),   # sunlit yellow-green
+    (166, 216, 186),   # frost accent
+)
+LEAF_FAMILY = {
+    DARK_GREEN: ((0, 0.34), (1, 0.38), (2, 0.28)),
+    GREEN: ((2, 0.10), (3, 0.32), (4, 0.34), (5, 0.24)),
+    FROST: ((6, 1.0),),
+}
+LEAF_LEVELS = 7
+LEAF_BRIGHT_MIN = 0.58
+LEAF_BRIGHT_MAX = 1.06
+LEAF_LEVEL_STEP = (LEAF_LEVELS - 1) / (LEAF_BRIGHT_MAX - LEAF_BRIGHT_MIN)
+LEAF_FACTORS = tuple(LEAF_BRIGHT_MIN + (LEAF_BRIGHT_MAX - LEAF_BRIGHT_MIN)
+                     * i / (LEAF_LEVELS - 1) for i in range(LEAF_LEVELS))
+LEAF_WARM = (255, 238, 205)
+LEAF_LIT_WARM = (0.0, 0.20, 0.36, 0.52)
+LEAF_NORMAL_UP = -0.30
+# unit-ish vector pointing from the tree toward the key light
+# (camera space: -x left, -y up, -z toward viewer)
+KEY_LIGHT = (-0.522, -0.623, -0.583)
+AO_RADIUS = 26.0
 
 
 def clamp(v, lo=0.0, hi=1.0):
@@ -248,6 +277,7 @@ class Scene:
 
         self.star = ornaments.Reveal((116, 116), ornaments.topper(small))
         self.greeting = self.make_greeting()
+        self.boot_foliage()
         self.boot_lights()
 
     def glyph(self, char, color, shade=SHADES - 1, size=1):
@@ -320,34 +350,113 @@ class Scene:
             self.shaded[key] = img
         return self.shaded[key]
 
-    @staticmethod
-    def lit_tint(color, level):
-        """Leaf color when a nearby bulb shines on it (level 1..3)."""
-        k = (0.0, 0.22, 0.42, 0.60)[level]
-        return blend(color, (255, 238, 205), k)
+    def boot_foliage(self):
+        """Precompute depth shading data, natural greens and ambient occlusion."""
+        rng = random.Random(SEED + 2)
+        n_model = len(self.model)
+        self.shadow = [1.0] * n_model
+        self.leaf_data = [None] * n_model
+        foliage = []             # (model index, x, y, z)
+        prelim = []              # tone, inner, shelf, approximate normal
 
-    def boot_lights(self):
-        """Precompute light metadata, glow sprites, leaf lighting and shadows.
-
-        Everything here is built once at startup, so the frame loop only does
-        cheap lookups and never regenerates bulbs, glows or neighbour lists.
-        """
-        # static branch shadows: leaves tucked under a tier and deep inside
-        # the crown get less light, so the boughs read as separate layers
-        self.shadow = [1.0] * len(self.model)
-        foliage = []
         for i, (x, y, z, kind, char, color, appear, size) in enumerate(self.model):
-            if kind != "leaf" or color not in (GREEN, DARK_GREEN, FROST):
+            family = LEAF_FAMILY.get(color)
+            if kind != "leaf" or family is None:
                 continue
             foliage.append((i, x, y, z))
+            # pick one of several natural green tones for this leaf
+            roll = rng.random()
+            tone = family[-1][0]
+            acc = 0.0
+            for tone_idx, weight in family:
+                acc += weight
+                if roll <= acc:
+                    tone = tone_idx
+                    break
+            # interior leaves are darker than the outer shell
             h = clamp(y / TREE_H, 0.0, 1.0)
-            saw = (h * TIERS) % 1.0
             env = envelope(h, math.atan2(z, x))
-            depth = clamp(math.hypot(x, z) / env, 0.0, 1.2) if env > 1.0 else 0.0
-            shelf = 0.62 + 0.38 * clamp(saw / 0.45)   # under the bough above
-            inner = 0.80 + 0.20 * clamp((depth - 0.60) / 0.35)
-            self.shadow[i] = shelf * inner
+            ratio = clamp(math.hypot(x, z) / env, 0.0, 1.2) if env > 1.0 else 0.0
+            outer = clamp((ratio - 0.36) / 0.52)
+            outer = outer * outer * (3.0 - 2.0 * outer)
+            inner = 0.68 + 0.32 * outer
+            # leaves tucked under the bough above catch less light
+            saw = (h * TIERS) % 1.0
+            shelf = 0.82 + 0.18 * clamp(saw / 0.45)
+            # approximate needle normal: outward from the trunk, tilted up
+            r = math.hypot(x, z)
+            nx, nz = (x / r, z / r) if r > 1e-4 else (0.0, 0.0)
+            inv = 1.0 / math.sqrt(nx * nx + LEAF_NORMAL_UP * LEAF_NORMAL_UP + nz * nz)
+            nx *= inv
+            ny = LEAF_NORMAL_UP * inv
+            nz *= inv
+            prelim.append((i, x, y, z, tone, inner, shelf, nx, ny, nz))
 
+        # spatial grid for ambient occlusion + bulb-to-leaf lookup
+        cell = AO_RADIUS
+        grid = {}
+        for i, x, y, z in foliage:
+            key = (int(math.floor(x / cell)), int(math.floor(y / cell)),
+                   int(math.floor(z / cell)))
+            grid.setdefault(key, []).append((i, x, y, z))
+        self.foliage_grid = grid
+        self.foliage_cell = cell
+        r2 = cell * cell
+
+        key_y = KEY_LIGHT[1]
+        for i, x, y, z, tone, inner, shelf, nx, ny, nz in prelim:
+            cx = int(math.floor(x / cell))
+            cy = int(math.floor(y / cell))
+            cz = int(math.floor(z / cell))
+            count = 0
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for dz in (-1, 0, 1):
+                        pts = grid.get((cx + dx, cy + dy, cz + dz))
+                        if pts is None:
+                            continue
+                        for _, lx, ly, lz in pts:
+                            ddx = lx - x
+                            ddy = ly - y
+                            ddz = lz - z
+                            if ddx * ddx + ddy * ddy + ddz * ddz <= r2:
+                                count += 1
+            count -= 1           # ignore the leaf itself
+            # overlapping branches: denser neighborhoods get a little darker
+            density = 0.80 + 0.20 * math.exp(-max(count, 0) / 34.0)
+            occ = inner * shelf * density
+            self.shadow[i] = occ
+            self.leaf_data[i] = (tone * LEAF_LEVELS * 4, 0.68 * occ,
+                                 nx, ny * key_y, nz)
+
+        # pre-render the finite foliage palette:
+        # [tone][brightness level][lit by nearby bulb 0..3]
+        self.leaf_lit = []
+        colors = set()
+        for tone_color in LEAF_TONES:
+            levels = []
+            for factor in LEAF_FACTORS:
+                rgb = tuple(min(255, int(c * factor + 0.5)) for c in tone_color)
+                lit = [rgb]
+                for q in (1, 2, 3):
+                    boost = tuple(min(255, int(c * (1.0 + 0.09 * q)))
+                                  for c in rgb)
+                    lit.append(blend(boost, LEAF_WARM, LEAF_LIT_WARM[q]))
+                levels.append(tuple(lit))
+                colors.update(lit)
+            self.leaf_lit.append(levels)
+
+        # flat lookup table: [(tone * LEAF_LEVELS + level) * 4 + lit_level]
+        self.leaf_colors = [c for tone_levels in self.leaf_lit
+                            for shades in tone_levels for c in shades]
+        leaf_chars = {self.model[i][4] for i, _, _, _ in foliage}
+        for char in leaf_chars:
+            for size in range(3):
+                for color in colors:
+                    self.glyph(char, color, SHADES - 1, size)
+
+    def boot_lights(self):
+        """Precompute light metadata, glow sprites and bulb-to-leaf lighting."""
         # per-light intensity and slow, slightly irregular flicker
         rng = random.Random(SEED + 1)
         tau = 2 * math.pi
@@ -378,32 +487,37 @@ class Scene:
             self.glow_core.append(cores)
             self.glow_halo.append(halos)
 
-        # closest leaves to each bulb, so nearby foliage catches its light
+        # closest foliage leaves to each bulb, queried through the shared grid
         reach = 46.0
+        reach2 = reach * reach
+        grid = self.foliage_grid
+        cell = self.foliage_cell
+        span = int(math.ceil(reach / cell))
         self.light_leaves = {}
-        self.lit_color = {}
-        combos = set()
         for i, x, y, z, tone, base, ph1, sp1, ph2, sp2, appear in self.lights:
+            cx = int(math.floor(x / cell))
+            cy = int(math.floor(y / cell))
+            cz = int(math.floor(z / cell))
             close = []
-            for li, lx, ly, lz in foliage:
-                d2 = (lx - x) ** 2 + (ly - y) ** 2 + (lz - z) ** 2
-                if d2 < reach * reach:
-                    close.append((d2, li))
+            for dx in range(-span, span + 1):
+                for dy in range(-span, span + 1):
+                    for dz in range(-span, span + 1):
+                        pts = grid.get((cx + dx, cy + dy, cz + dz))
+                        if pts is None:
+                            continue
+                        for li, lx, ly, lz in pts:
+                            ddx = lx - x
+                            ddy = ly - y
+                            ddz = lz - z
+                            d2 = ddx * ddx + ddy * ddy + ddz * ddz
+                            if d2 < reach2:
+                                close.append((d2, li))
             close.sort()
             near = []
             for d2, li in close[:LIGHT_NEIGHBORS]:
                 w = 1.0 - math.sqrt(d2) / reach
                 near.append((li, w * w))
-                combos.add((self.model[li][4], self.model[li][5], self.model[li][7]))
             self.light_leaves[i] = near
-
-        # pre-render the lit glyph variants so the first lit frame is smooth
-        for char, color, size in combos:
-            for lvl in (1, 2, 3):
-                c = self.lit_tint(color, lvl)
-                self.lit_color[(color, lvl)] = c
-                for shade in range(SHADES):
-                    self.glyph(char, c, shade, size)
 
     def draw(self, screen, t):
         screen.blit(self.sky, (0, 0))
@@ -437,6 +551,18 @@ class Scene:
                 illum[li] += shine * w
 
         lights_on = 0
+        # world-fixed key light expressed in the model's rotating frame
+        lx_m = ca * KEY_LIGHT[0] + sa * KEY_LIGHT[2]
+        lz_m = -sa * KEY_LIGHT[0] + ca * KEY_LIGHT[2]
+        leaf_data = self.leaf_data
+        leaf_colors = self.leaf_colors
+        offsets = self.offsets
+        glyph = self.glyph
+        inv_2r = 1.0 / (2 * RADIUS)
+        last_shade = SHADES - 1
+        leaf_min = LEAF_BRIGHT_MIN
+        leaf_step = LEAF_LEVEL_STEP
+        leaf_last = LEAF_LEVELS - 1
         for idx, (x, y, z, kind, char, color, appear, size) in enumerate(self.model):
             if t < appear:
                 continue
@@ -445,9 +571,13 @@ class Scene:
             s = CAMERA / (CAMERA + rz)    # perspective
             sx = WIDTH / 2 + rx * s
             sy = BASE_Y + (y - TREE_H - rz * TILT) * s
-            front = clamp(0.5 - rz / (2 * RADIUS))
-            shade = int(front * (SHADES - 1) + 0.5)
+            front = 0.5 - rz * inv_2r
+            if front < 0.0:
+                front = 0.0
+            elif front > 1.0:
+                front = 1.0
             if kind == "orn":           # pops in with a little overshoot
+                shade = int(front * last_shade + 0.5)
                 img = self.ornament(char, shade)
                 k = progress(t, appear, appear + 0.6)
                 grow = k + 0.5 * math.sin(k * math.pi)
@@ -467,23 +597,49 @@ class Scene:
                 items.append((rz + 0.02, halo,
                               halo.get_rect(center=(sx, sy)).topleft,
                               pygame.BLEND_RGB_ADD))
-                lshade = min(SHADES - 1, 2 + int(bright * (SHADES - 3) + 0.5))
-                dx, dy = self.offsets[size]
-                items.append((rz, self.glyph(char, color, lshade, size),
+                lshade = min(last_shade, 2 + int(bright * (SHADES - 3) + 0.5))
+                dx, dy = offsets[size]
+                items.append((rz, glyph(char, color, lshade, size),
                               (sx - dx, sy - dy), 0))
                 items.append((rz - 0.02, core,
                               core.get_rect(center=(sx, sy)).topleft,
                               pygame.BLEND_RGB_ADD))
                 continue
-            # leaves/trunk: static branch shadow + glow from nearby bulbs
-            shade = int(front * self.shadow[idx] * (SHADES - 1) + 0.5)
-            li = illum[idx]
-            if li > 0.05 and color in (GREEN, DARK_GREEN, FROST):
-                lvl = 1 if li < 0.20 else (2 if li < 0.45 else 3)
-                color = self.lit_color[(color, lvl)]
-                shade = min(SHADES - 1, shade + lvl)
-            dx, dy = self.offsets[size]
-            items.append((rz, self.glyph(char, color, shade, size),
+            leaf = leaf_data[idx]
+            if leaf is not None:
+                # depth + directional key light + precomputed occlusion
+                tone_off, occ_k, nx, ny_lit, nz = leaf
+                dot = nx * lx_m + ny_lit + nz * lz_m
+                facing = dot if dot > 0.0 else 0.0
+                depth_b = 0.68 + 0.32 * front
+                key_b = 0.82 + 0.26 * facing
+                b = 0.36 + occ_k * depth_b * key_b
+                lev = int((b - leaf_min) * leaf_step + 0.5)
+                if lev < 0:
+                    lev = 0
+                elif lev > leaf_last:
+                    lev = leaf_last
+                li = illum[idx]
+                if li > 0.05:
+                    lit_lvl = 1 if li < 0.20 else (2 if li < 0.45 else 3)
+                else:
+                    lit_lvl = 0
+                # perspective-based glyph size: foreground larger, background smaller
+                if s > 1.10 and size < 2:
+                    psize = size + 1
+                elif s < 0.89 and size > 0:
+                    psize = size - 1
+                else:
+                    psize = size
+                dx, dy = offsets[psize]
+                color = leaf_colors[tone_off + lev * 4 + lit_lvl]
+                items.append((rz, glyph(char, color, last_shade, psize),
+                              (sx - dx, sy - dy), 0))
+                continue
+            # trunk and snow leaves keep the original palette
+            shade = int(front * last_shade + 0.5)
+            dx, dy = offsets[size]
+            items.append((rz, glyph(char, color, shade, size),
                           (sx - dx, sy - dy), 0))
 
         # gifts drop from the sky, bounce, and then turn with the tree
