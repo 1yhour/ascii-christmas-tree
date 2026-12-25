@@ -6,7 +6,6 @@ Single-file Pygame script: `tree.py` renders an ASCII Christmas tree over a star
 
 - `python tree.py` — entrypoint is `main()` under `if __name__ == "__main__"`.
 - Dependency: `pygame` (installed manually into the system Python 3.13; no `requirements.txt`, `pyproject.toml`, or lockfile exists).
-- Environment gotcha: `pip` crashes on this machine because `pyreadline 2.1` in site-packages uses `collections.Callable` (removed in Python 3.10+). Run pip with an empty `readline.py` stub first on `PYTHONPATH` (e.g. a temp dir), or uninstall `pyreadline`.
 - No tests, linter, formatter, or build steps are configured.
 
 ## Code conventions
